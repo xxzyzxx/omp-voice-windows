@@ -31,24 +31,11 @@ export const CAP_CUT_SCAN_MS = 800;
 export const MIN_PHRASE_RMS = 0.005;
 
 /**
- * A space press this soon after the previous one repeats a held key instead of
- * tapping a second time. Kitty names repeats exactly; this window covers the
- * terminals that send a bare space for both.
- */
-export const REPEAT_GAP_MS = 150;
-
-/**
  * Loopback ports a client may forward its microphone helper to. Each client
  * picks a free one when it sets up, so two machines never claim the same port
  * on the same host.
  */
 export const AUDIO_PORTS = Array.from({ length: 16 }, (_, index) => 47777 + index);
-
-/**
- * A space press this long after the previous space event is a new press, not
- * the auto-repeat of a held key. Used to recover a lost key release.
- */
-export const RELEASE_GAP_MS = 250;
 
 /** The listening indicator alternates filled and empty at this interval. */
 export const LISTENING_BLINK_MS = 600;

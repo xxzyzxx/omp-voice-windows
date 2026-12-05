@@ -1,7 +1,7 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { DictationEditor } from "./src/editor.ts";
 import { SpaceHold } from "./src/hold.ts";
-import { ProbeEditor } from "./src/probe.ts";
+import { probeInput } from "./src/probe.ts";
 import { listAudioSources, pinAudioSource } from "./src/source.ts";
 import { parseHost, writeSetup } from "./src/setup.ts";
 import { Stt } from "./src/stt.ts";
@@ -18,6 +18,7 @@ type Ui = {
 export default function dictationExtension(pi: ExtensionAPI): void {
 	let ui: Ui | undefined;
 	let editor: DictationEditor | undefined;
+	let stopProbe: (() => void) | undefined;
 	let sttPromise: Promise<Stt> | undefined;
 
 	const getStt = (): Promise<Stt> => {
@@ -54,7 +55,10 @@ export default function dictationExtension(pi: ExtensionAPI): void {
 		onStart: () => process.emit("omp-voice:dictation-start" as never),
 		// [omp-windows patch] Voice-only mode: one hold, one prompt.
 		onCommitted: () => {
-			if (voiceOnlyMode.active && editor && editor.focused !== false) editor.submitPrompt();
+			if (!voiceOnlyMode.active) return;
+			// The composer has no "press Enter" call: send the draft directly.
+			const draft = editor?.takeDraft().trim();
+			if (draft) pi.sendUserMessage(draft);
 		},
 	});
 	const voiceOnlyMode = new VoiceOnlyMode(hold);
@@ -147,11 +151,9 @@ export default function dictationExtension(pi: ExtensionAPI): void {
 		if (!ctx.hasUI) return;
 		ui = ctx.ui;
 
-		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
-			if (process.env.PI_DICTATION_PROBE) return new ProbeEditor(tui, theme, keybindings);
-			editor = new DictationEditor(tui, theme, keybindings);
-			return editor;
-		});
+		editor = new DictationEditor(ctx.ui);
+		stopProbe?.();
+		stopProbe = process.env.PI_DICTATION_PROBE ? ctx.ui.onTerminalInput(probeInput) : undefined;
 
 		// [omp-windows patch] Space is no longer a dictation key; probe mode
 		// (key logging only) starts no sessions.
@@ -164,8 +166,8 @@ export default function dictationExtension(pi: ExtensionAPI): void {
 		});
 	});
 
-	// A submitted prompt clears the editor; an open session must not refill it
-	// with a transcript written against the old buffer.
+	// A submitted prompt clears the composer; an open session must not put its
+	// transcript into the next draft.
 	pi.on("input", () => {
 		hold.cancel();
 	});
@@ -174,5 +176,7 @@ export default function dictationExtension(pi: ExtensionAPI): void {
 		hold.cancel();
 		voiceOnlyMode.disable(false);
 		focusHold?.stop();
+		stopProbe?.();
+		stopProbe = undefined;
 	});
 }

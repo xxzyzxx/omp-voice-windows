@@ -1,21 +1,23 @@
 /**
- * One dictation stretch: mic -> segmenter -> recognizer -> editor region.
+ * One dictation stretch: mic -> segmenter -> recognizer -> composer.
  *
- * The region is created on key press and frozen on release. Nothing outside it
- * is ever rewritten, so the rest of the buffer stays the user's.
+ * [omp-windows patch] Finished phrases are inserted at the caret; the phrase
+ * still open is only previewed. The draft itself is never rewritten, so the
+ * rest of it stays the user's.
  */
 import type { Microphone } from "./capture.ts";
 import { LISTENING_BLINK_MS, MIN_PHRASE_MS, MIN_PHRASE_RMS, PARTIAL_INTERVAL_MS, msToSamples } from "./config.ts";
 import { trace } from "./debug.ts";
-import { commitPartial, joinText, regionCursorOffset, renderRegion, withPartial, type Region } from "./region.ts";
 import { Segmenter, rmsOf } from "./segmenter.ts";
 import { openAudioSource, type OpenMic } from "./source.ts";
 import type { Stt } from "./stt.ts";
 import { cleanTranscript } from "./transcript.ts";
 
 export type SessionUi = {
-	/** Replace the editor text, place the cursor at `cursorOffset`, dim `partialLength` before it. */
-	write(text: string, cursorOffset: number, partialLength: number): void;
+	/** Show the phrase still being spoken; an empty string removes it. */
+	preview(text: string): void;
+	/** Insert a finished phrase at the caret. */
+	insert(text: string): void;
 	status(text: string | undefined): void;
 	/** Indicator text for a blink phase, already coloured. */
 	indicator(state: "loading" | "listening", filled: boolean, client?: string): string;
@@ -28,7 +30,10 @@ export class DictationSession {
 	private readonly stt: Promise<Stt>;
 	private readonly ui: SessionUi;
 	private readonly openMic: OpenMic;
-	private region: Region | undefined;
+	/** Transcript of the phrase still open, shown as a preview. */
+	private partial = "";
+	/** Results may still reach the composer: from start until stop finished or cancel. */
+	private accepting = false;
 	private mic: Microphone | undefined;
 	private segmenter = new Segmenter();
 	private timer: ReturnType<typeof setInterval> | undefined;
@@ -60,10 +65,11 @@ export class DictationSession {
 		);
 	}
 
-	async start(region: Region): Promise<void> {
+	async start(): Promise<void> {
 		if (!this.stopped) return;
 		this.stopped = false;
-		this.region = region;
+		this.accepting = true;
+		this.partial = "";
 		this.segmenter = new Segmenter();
 		this.committedChars = 0;
 		this.startListening();
@@ -76,6 +82,7 @@ export class DictationSession {
 			});
 		} catch (error) {
 			this.stopped = true;
+			this.accepting = false;
 			this.stopListening();
 			this.ui.notify(
 				`Dictation: microphone unavailable (${error instanceof Error ? error.message : String(error)})`,
@@ -131,22 +138,16 @@ export class DictationSession {
 
 		// If the tail was too short to decode, or its decode returned nothing, the
 		// preview is the only transcript of that audio. Commit it, do not wipe it.
-		if (this.region && this.region.partial.length > 0) {
-			this.commitText(this.region.partial);
-			if (this.region.partial.length > 0) {
-				this.region = { ...this.region, partial: "" };
-				this.write();
-			}
-		}
+		if (this.partial.length > 0) this.commitText(this.partial);
 
 		const committed = this.committedChars > 0;
 		trace(`stop committed=${String(committed)} chars=${this.committedChars}`);
 		this.stopListening();
-		this.region = undefined;
+		this.accepting = false;
 		return committed;
 	}
 
-	/** Abandon the session and remove whatever it wrote. */
+	/** Abandon the session: drop the open phrase. Phrases already inserted stay. */
 	cancel(): void {
 		if (this.stopped) return;
 		this.stopped = true;
@@ -155,12 +156,9 @@ export class DictationSession {
 		this.mic = undefined;
 		this.segmenter.reset();
 
-		if (this.region && (this.region.committed.length > 0 || this.region.partial.length > 0)) {
-			const cleaned = joinText(this.region.before, this.region.after);
-			this.ui.write(cleaned, this.region.before.length, 0);
-		}
+		this.accepting = false;
+		this.setPartial("");
 		this.stopListening();
-		this.region = undefined;
 	}
 
 	private onSamples(samples: Float32Array): void {
@@ -189,7 +187,7 @@ export class DictationSession {
 
 	private async preview(): Promise<void> {
 		// Let queued phrases land first so the preview never rewrites newer text.
-		if (this.pending > 0 || this.stopped || !this.region) return;
+		if (this.pending > 0 || this.stopped) return;
 		const open = this.segmenter.open();
 		if (open.length < MIN_PHRASE_SAMPLES || rmsOf(open) < MIN_PHRASE_RMS) return;
 
@@ -197,9 +195,8 @@ export class DictationSession {
 		try {
 			const stt = await this.stt;
 			const text = cleanTranscript(await stt.recognize(open));
-			if (this.stopped || !this.region) return;
-			this.region = withPartial(this.region, text);
-			this.write();
+			if (this.stopped) return;
+			this.setPartial(text);
 		} catch (error) {
 			this.fail(error instanceof Error ? error : new Error(String(error)));
 		} finally {
@@ -208,16 +205,19 @@ export class DictationSession {
 	}
 
 	private commitText(text: string): void {
+		if (!this.accepting) return;
+		// The phrase replaces its own preview.
+		this.setPartial("");
 		const clean = text.trim();
-		if (!this.region || clean.length === 0) return;
-		this.region = commitPartial(withPartial(this.region, clean));
+		if (clean.length === 0) return;
 		this.committedChars += clean.length;
-		this.write();
+		this.ui.insert(clean);
 	}
 
-	private write(): void {
-		if (!this.region) return;
-		this.ui.write(renderRegion(this.region), regionCursorOffset(this.region), this.region.partial.length);
+	private setPartial(text: string): void {
+		if (this.partial === text) return;
+		this.partial = text;
+		this.ui.preview(text);
 	}
 
 	/** Alternate a filled red circle with an empty one while the session is live. */
